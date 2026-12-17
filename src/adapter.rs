@@ -2,7 +2,7 @@ use indexmap::IndexMap;
 use serde_json;
 use std::{collections::HashMap, fs, path::Path, time::SystemTime};
 use tanu_core::{
-    eyre, http,
+    eyre, http, masking,
     runner::{self, Test},
     ModuleName, ProjectName, Reporter, TestName,
 };
@@ -26,22 +26,24 @@ fn system_time_to_unix_millis(time: SystemTime) -> i64 {
         .as_millis() as i64
 }
 
+/// The placeholder tanu's masking writes in place of sensitive values.
+const MASK: &str = "*****";
+
 fn push_header_parameters(
     parameters: &mut Vec<Parameter>,
     prefix: &str,
     headers: &http::header::HeaderMap,
 ) {
+    // tanu decides what is sensitive (built-in list plus `extra_sensitive_headers`).
+    // Masking again here keeps credentials out of the report even when the run
+    // disabled masking with `--show-sensitive`, since Allure results get published.
+    let masked = masking::mask_headers(headers);
     for (name, value) in headers.iter() {
         let header_name = name.as_str();
-        let is_sensitive = matches!(
-            header_name,
-            "authorization"
-                | "proxy-authorization"
-                | "cookie"
-                | "set-cookie"
-                | "x-api-key"
-                | "x-auth-token"
-        );
+        let is_sensitive = value.as_bytes() == MASK.as_bytes()
+            || masked
+                .get(name)
+                .is_some_and(|v| v.as_bytes() == MASK.as_bytes());
 
         let (value, mode) = if is_sensitive {
             ("<masked>".to_string(), Some(ParameterMode::Masked))
@@ -58,17 +60,24 @@ fn push_header_parameters(
     }
 }
 
+/// Whether the call failed before any response arrived (connection refused, timeout, ...).
+/// tanu then logs a default response: status 200 with no headers, body or duration.
+fn has_no_response(log: &http::Log) -> bool {
+    log.response.headers.is_empty()
+        && log.response.body.is_empty()
+        && log.response.duration_req.is_zero()
+}
+
 /// Step name for an HTTP call, e.g. `GET /get?x=1 → 200 OK`.
 fn http_step_name(log: &http::Log) -> String {
-    let url = &log.request.url;
+    let url = masking::mask_url(&log.request.url);
     let query = url.query().map(|q| format!("?{q}")).unwrap_or_default();
-    format!(
-        "{} {}{} → {}",
-        log.request.method,
-        url.path(),
-        query,
-        log.response.status
-    )
+    let outcome = if has_no_response(log) {
+        "no response".to_string()
+    } else {
+        log.response.status.to_string()
+    };
+    format!("{} {}{} → {outcome}", log.request.method, url.path(), query)
 }
 
 /// Picks the attachment media type and file extension from a `Content-Type` header.
@@ -289,6 +298,12 @@ impl AllureReporter {
         headers: &http::header::HeaderMap,
     ) -> eyre::Result<Attachment> {
         let (media_type, ext) = media_type(headers);
+        // Mask sensitive fields (password, token, api_key, ...) regardless of `--show-sensitive`.
+        let content_type = headers
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok());
+        let body = masking::mask_body(body.as_bytes(), content_type);
+        let body = body.as_str();
         let content = if media_type == "application/json" {
             serde_json::from_str::<serde_json::Value>(body)
                 .and_then(|v| serde_json::to_string_pretty(&v))
@@ -342,7 +357,7 @@ impl AllureReporter {
             Event::Http(log) => {
                 let mut parameters = vec![Parameter {
                     name: "url".to_string(),
-                    value: log.request.url.to_string(),
+                    value: masking::mask_url(&log.request.url).to_string(),
                     excluded: None,
                     mode: None,
                 }];
@@ -365,14 +380,29 @@ impl AllureReporter {
                     )?);
                 }
 
+                // When a response was received, whether its status is expected is up to
+                // the test's checks, so the call itself is never marked as failed.
+                let (status, status_details) = if has_no_response(log) {
+                    (
+                        Status::Broken,
+                        Some(StatusDetails {
+                            known: None,
+                            muted: None,
+                            flaky: None,
+                            message: Some("No response received".to_string()),
+                            trace: None,
+                        }),
+                    )
+                } else {
+                    (Status::Passed, None)
+                };
+
                 Step {
                     name: http_step_name(log),
                     parameters,
                     attachments,
-                    // A response was received; whether its status is expected is up to the
-                    // test's checks, so the call itself is never marked as failed.
-                    status: Status::Passed,
-                    status_details: Default::default(),
+                    status,
+                    status_details,
                     stage: Some(Stage::Finished),
                     start: Some(system_time_to_unix_millis(log.started_at)),
                     stop: Some(system_time_to_unix_millis(log.ended_at)),
@@ -770,6 +800,71 @@ mod tests {
         assert!(results[0]
             .labels
             .contains(&Label::custom("framework", "tanu")));
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn credentials_are_masked_in_url_headers_and_bodies() {
+        let dir = temp_results_dir();
+        let mut reporter = AllureReporter::with_results_dir(&dir);
+        let (p, m, t) = key();
+        let mut log = http_log(
+            "http://x/login?access_token=abc&q=1",
+            200,
+            r#"{"user":"alice","token":"s3cr3t"}"#,
+        );
+        log.request.body = Some(r#"{"user":"alice","password":"hunter2"}"#.to_string());
+        log.request
+            .headers
+            .insert(http::header::AUTHORIZATION, "Bearer abc".parse().unwrap());
+        reporter
+            .on_call(p.clone(), m.clone(), t.clone(), runner::CallLog::Http(log))
+            .await
+            .unwrap();
+        reporter.on_end(p, m, t, test(Ok(()))).await.unwrap();
+
+        let results = read_results(&dir);
+        let step = &results[0].steps[0];
+        assert!(!step.name.contains("abc"), "{}", step.name);
+        assert!(!step.parameters[0].value.contains("abc"));
+        assert!(step.parameters[0].value.contains("q=1"));
+        let auth = step
+            .parameters
+            .iter()
+            .find(|p| p.name == "request.header.authorization")
+            .unwrap();
+        assert_eq!(auth.value, "<masked>");
+        assert!(matches!(auth.mode, Some(ParameterMode::Masked)));
+
+        let read = |i: usize| {
+            fs::read_to_string(Path::new(&dir).join(&step.attachments[i].source)).unwrap()
+        };
+        let request = read(0);
+        assert!(!request.contains("hunter2") && request.contains("alice"));
+        let response = read(1);
+        assert!(!response.contains("s3cr3t") && response.contains("alice"));
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn call_without_response_is_broken_step() {
+        let dir = temp_results_dir();
+        let mut reporter = AllureReporter::with_results_dir(&dir);
+        let (p, m, t) = key();
+        let mut log = http_log("http://x/get", 200, "");
+        log.response = Default::default();
+        reporter
+            .on_call(p.clone(), m.clone(), t.clone(), runner::CallLog::Http(log))
+            .await
+            .unwrap();
+        reporter.on_end(p, m, t, test(Ok(()))).await.unwrap();
+
+        let results = read_results(&dir);
+        let step = &results[0].steps[0];
+        assert_eq!(step.name, "POST /get → no response");
+        assert_eq!(step.status, Status::Broken);
+        let names: Vec<_> = step.attachments.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["Request body"]);
         fs::remove_dir_all(dir).ok();
     }
 

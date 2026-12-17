@@ -12,7 +12,7 @@ Add the crate to your workspace alongside `tanu`:
 
 ```toml
 [dependencies]
-tanu-allure = "1.1"
+tanu-allure = "1.2"
 ```
 
 ## Usage
